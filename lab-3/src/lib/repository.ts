@@ -1,0 +1,189 @@
+import 'server-only';
+
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { revalidateTag, unstable_cache } from 'next/cache';
+import { isImageDraft, type DynamicImage, type ImageDraft } from './images';
+
+// DummyJSON renders images but has no image-list/CRUD API. This application
+// owns its catalog in .data/images.json; quotes only seed it on the first request.
+// This store requires persistent writable storage and a single Node.js process.
+const storePath = path.join(process.cwd(), '.data', 'images.json');
+const cacheTag = 'images';
+let pending: Promise<unknown> = Promise.resolve();
+
+import { requireAdmin, requireUser } from './auth';
+import { z } from 'zod';
+import { dynamicImageSchema, imageMutationSchema, quotesResponseSchema } from './schemas';
+export type { ImageMutation } from './schemas';
+
+export interface ImageListOptions {
+  query?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface ImageListResult {
+  images: DynamicImage[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+function serialize<T>(operation: () => Promise<T>): Promise<T> {
+  const result = pending.then(operation);
+  pending = result.catch(() => undefined);
+  return result;
+}
+
+function hasCode(error: unknown, code: string): boolean {
+  return error instanceof Error && 'code' in error && error.code === code;
+}
+
+function validId(id: unknown): id is string {
+  return typeof id === 'string' && id.trim().length > 0 && id.length <= 128;
+}
+
+function copyDraft(draft: ImageDraft): ImageDraft {
+  return {
+    title: draft.title.trim(), text: draft.text,
+    width: draft.width, height: draft.height,
+    background: draft.background, color: draft.color, fontSize: draft.fontSize,
+  };
+}
+
+async function fetchInitialCatalog(): Promise<DynamicImage[]> {
+  let payload: unknown;
+  try {
+    const response = await fetch('https://dummyjson.com/quotes?limit=40', {
+      next: { revalidate: 3600 },
+      signal: AbortSignal.timeout(10_000),
+      redirect: 'error',
+    });
+    if (!response.ok) {
+      throw new Error(`Quotes service returned HTTP ${response.status}.`);
+    }
+    payload = await response.json();
+  } catch (cause) {
+    throw new Error('Could not initialize the image catalog from the quotes service (10-second timeout).', { cause });
+  }
+
+  const result = quotesResponseSchema.safeParse(payload);
+  if (!result.success) throw new Error('DummyJSON вернул некорректный список цитат.');
+  const ids = new Set<number>();
+  return result.data.quotes.map((quote, index) => {
+    if (ids.has(quote.id)) throw new Error('DummyJSON вернул повторяющиеся идентификаторы.');
+    ids.add(quote.id);
+    const hue = (index * 137) % 360;
+    const channel = (offset: number) => Math.round(215 + 25 * Math.cos((hue + offset) * Math.PI / 180))
+      .toString(16).padStart(2, '0');
+    const draft: ImageDraft = {
+      title: (quote.author.trim() || `Изображение ${index + 1}`).slice(0, 80),
+      text: quote.quote.slice(0, 100),
+      width: 800 + (index % 3) * 200,
+      height: 600 + (index % 2) * 200,
+      background: `#${channel(0)}${channel(120)}${channel(240)}`,
+      color: '#303a32',
+      fontSize: 36 + (index % 4) * 8,
+    };
+    if (!isImageDraft(draft)) throw new Error(`Quote ${quote.id} could not be converted to an image.`);
+    return { id: `quote-${quote.id}`, ...draft };
+  });
+}
+
+async function writeCatalog(images: DynamicImage[]): Promise<void> {
+  const temporaryPath = `${storePath}.${randomUUID()}.tmp`;
+  try {
+    await mkdir(path.dirname(storePath), { recursive: true });
+    await writeFile(temporaryPath, `${JSON.stringify(images, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
+    await rename(temporaryPath, storePath);
+  } catch (cause) {
+    throw new Error('Could not persist the image catalog. Check that .data is writable.', { cause });
+  } finally {
+    await unlink(temporaryPath).catch(() => undefined);
+  }
+}
+
+// Only call while holding serialize(): initialization and mutations share a lock.
+async function loadCatalog(): Promise<DynamicImage[]> {
+  let contents: string;
+  try {
+    contents = await readFile(storePath, 'utf8');
+  } catch (cause) {
+    if (!hasCode(cause, 'ENOENT')) {
+      throw new Error('Could not read the image catalog from .data/images.json.', { cause });
+    }
+    const images = await fetchInitialCatalog();
+    await writeCatalog(images);
+    return images;
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contents);
+  } catch (cause) {
+    throw new Error('The image catalog contains invalid JSON; existing data was not overwritten.', { cause });
+  }
+  const validated = z.array(dynamicImageSchema).parse(parsed);
+  const ids = new Set<string>();
+  for (const image of validated) {
+    if (ids.has(image.id)) throw new Error('Каталог содержит повторяющиеся идентификаторы.');
+    ids.add(image.id);
+  }
+  return validated;
+}
+
+const readCatalog: () => Promise<DynamicImage[]> = unstable_cache(
+  () => serialize(loadCatalog),
+  ['image-catalog-v1'],
+  { revalidate: 60, tags: [cacheTag] },
+);
+
+export async function listImages({ query = '', page = 1, limit = 12 }: ImageListOptions = {}): Promise<ImageListResult> {
+  if (typeof query !== 'string' || query.length > 100
+    || !Number.isInteger(page) || page < 1 || page > 10_000
+    || !Number.isInteger(limit) || limit < 1 || limit > 24) {
+    throw new Error('Invalid catalog query: q must be at most 100 characters, page 1–10000, and limit 1–24.');
+  }
+  const needle = query.trim().toLocaleLowerCase();
+  const catalog = await readCatalog();
+  const matches = catalog.filter(image => !needle
+    || `${image.title}\n${image.text}`.toLocaleLowerCase().includes(needle));
+  return {
+    images: matches.slice((page - 1) * limit, page * limit),
+    total: matches.length, page, limit,
+  };
+}
+
+export async function getImage(id: string): Promise<DynamicImage | null> {
+  if (!validId(id)) throw new Error('Image id must be a non-empty string of at most 128 characters.');
+  return (await readCatalog()).find(image => image.id === id) ?? null;
+}
+
+export async function mutateImage(value: unknown): Promise<DynamicImage | null> {
+  await requireUser();
+  const input = imageMutationSchema.parse(value);
+  if (input.type === 'delete') await requireAdmin();
+
+  return serialize(async () => {
+    const images = await loadCatalog();
+    let image: DynamicImage | null = null;
+    if (input.type === 'create') {
+      image = { id: randomUUID(), ...copyDraft(input.draft) };
+      images.unshift(image);
+    } else {
+      const index = images.findIndex(item => item.id === input.id);
+      if (index === -1) return null;
+      if (input.type === 'delete') {
+        images.splice(index, 1);
+      } else {
+        image = { id: input.id, ...copyDraft(input.draft) };
+        images[index] = image;
+      }
+    }
+    await writeCatalog(images);
+    revalidateTag(cacheTag, { expire: 0 });
+    return image;
+  });
+}
