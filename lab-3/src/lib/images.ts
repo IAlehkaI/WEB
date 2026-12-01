@@ -13,10 +13,10 @@ export function isImageDraft(value: unknown): value is ImageDraft {
   return imageCreateSchema.safeParse(value).success;
 }
 
-// Параметры соответствуют DummyJSON Image; SVG используется только в редакторе.
+// Параметры соответствуют DummyJSON Image; локальный SVG также служит резервным просмотром.
 export function getApiUrl(image: ImageDraft): string {
   const query = new URLSearchParams({ text: image.text, fontSize: String(image.fontSize) });
-  return `https://dummyjson.com/image/${image.width}x${image.height}/${image.background.slice(1)}/${image.color.slice(1)}?${query}`;
+  return `http://127.0.0.1:8888/image/${image.width}x${image.height}/${image.background.slice(1)}/${image.color.slice(1)}?${query}`;
 }
 
 export function getPreviewUrl(image: ImageDraft): string {

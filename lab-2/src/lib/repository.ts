@@ -56,7 +56,7 @@ function copyDraft(draft: ImageDraft): ImageDraft {
 async function fetchInitialCatalog(): Promise<DynamicImage[]> {
   let payload: unknown;
   try {
-    const response = await fetch('https://dummyjson.com/quotes?limit=40', {
+    const response = await fetch('http://127.0.0.1:8888/quotes?limit=40', {
       next: { revalidate: 3600 },
       signal: AbortSignal.timeout(10_000),
       redirect: 'error',
@@ -149,7 +149,7 @@ async function loadCatalog(): Promise<DynamicImage[]> {
 
 const readCatalog: () => Promise<DynamicImage[]> = unstable_cache(
   () => serialize(loadCatalog),
-  ['image-catalog-v1'],
+  ['image-catalog-local-v2'],
   { revalidate: 60, tags: [cacheTag] },
 );
 

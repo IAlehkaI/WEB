@@ -25,7 +25,7 @@ describe('модель динамического изображения', () =>
 
   it('строит совместимый с DummyJSON URL и кодирует текст', () => {
     const url = new URL(getApiUrl({ ...valid, text: 'Привет & React?' }));
-    expect(url.origin).toBe('https://dummyjson.com');
+    expect(url.origin).toBe('http://127.0.0.1:8888');
     expect(url.pathname).toBe('/image/800x600/dce8df/244b3e');
     expect(url.searchParams.get('text')).toBe('Привет & React?');
     expect(url.searchParams.get('fontSize')).toBe('48');
